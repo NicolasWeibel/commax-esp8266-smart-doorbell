@@ -154,6 +154,21 @@ bool DeliveryManager::supersedeSequence(const char* sequenceId,
   return true;
 }
 
+bool DeliveryManager::requestRefresh(const char* sequenceId,
+                                     uint64_t nowMs) {
+  const int index = findBySequence(sequenceId);
+  if (index < 0) {
+    return false;
+  }
+  Job& job = jobs_[index];
+  // During a failure series the retry schedule already brings it back.
+  if (job.initialConfirmed && job.failuresInSeries == 0U &&
+      job.nextAttemptMs > nowMs) {
+    job.nextAttemptMs = nowMs;
+  }
+  return true;
+}
+
 bool DeliveryManager::nextDue(uint64_t nowMs,
                               DeliveryAttempt& attempt) const {
   int best = -1;
@@ -372,6 +387,14 @@ bool DeliveryManager::hasDueJob(uint64_t nowMs) const {
   return false;
 }
 
+bool DeliveryManager::hasUnconfirmedJob() const {
+  for (const auto& job : jobs_) {
+    if (job.used && !job.initialConfirmed) {
+      return true;
+    }
+  }
+  return false;
+}
 
 bool DeliveryManager::containsSequence(const char* sequenceId) const {
   return findBySequence(sequenceId) >= 0;

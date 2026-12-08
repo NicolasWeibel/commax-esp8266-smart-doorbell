@@ -43,3 +43,29 @@ if ($LASTEXITCODE -ne 0) {
 if ($LASTEXITCODE -ne 0) {
   throw "Message tests failed (exit $LASTEXITCODE)."
 }
+
+$OtaOutput = Join-Path $Build "function_protocol_tests.exe"
+& $Compiler @CompilerArguments -std=gnu++17 -Wall -Wextra -Werror `
+  -I"$Root\SmartDoorbell" `
+  "$Root\tests\host\FunctionProtocolTests.cpp" `
+  -o $OtaOutput
+if ($LASTEXITCODE -ne 0) {
+  throw "OTA protocol test compilation failed (exit $LASTEXITCODE)."
+}
+& $OtaOutput
+if ($LASTEXITCODE -ne 0) {
+  throw "OTA protocol tests failed (exit $LASTEXITCODE)."
+}
+
+$VisitOutput = Join-Path $Build "visit_log_tests.exe"
+& $Compiler @CompilerArguments -std=gnu++17 -Wall -Wextra -Werror `
+  -I"$Root\SmartDoorbell" `
+  "$Root\tests\host\VisitLogTests.cpp" `
+  -o $VisitOutput
+if ($LASTEXITCODE -ne 0) {
+  throw "Visit log test compilation failed (exit $LASTEXITCODE)."
+}
+& $VisitOutput
+if ($LASTEXITCODE -ne 0) {
+  throw "Visit log tests failed (exit $LASTEXITCODE)."
+}

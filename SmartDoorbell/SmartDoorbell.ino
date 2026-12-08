@@ -54,6 +54,10 @@ void printConsoleHelp() {
   Serial.println(F("  wificonfig - mostrar DHCP y MAC"));
   Serial.println(F("  wifireconnect - reciclar interfaz Wi-Fi ahora"));
   Serial.println(F("  coredebug on|off - salida interna del Core"));
+  Serial.println(F("  ota        - buscar actualizacion ahora (con el timbre quieto)"));
+  Serial.println(F("  otastatus  - mostrar build y estado de la OTA"));
+  Serial.println(F("  prueba     - aviso neutro de prueba con foto (con el timbre quieto)"));
+  Serial.println(F("  registro   - mostrar las lineas que se mandan a la funcion"));
 }
 
 void printControllerStatus() {
@@ -173,6 +177,24 @@ void executeSerialCommand(String command) {
     const bool started = controller.forceWifiReconnect();
     Serial.print(F("[INFO] WIFI_COMMAND | reconnect="));
     Serial.println(started ? F("started") : F("failed"));
+    return;
+  }
+  if (command == F("ota")) {
+    controller.requestOtaCheck();
+    Serial.println(F("[INFO] OTA | check_requested | runs_when_idle"));
+    return;
+  }
+  if (command == F("otastatus")) {
+    controller.printOtaStatus();
+    return;
+  }
+  if (command == F("prueba")) {
+    controller.requestTestNotification();
+    Serial.println(F("[INFO] TEST | requested | runs_when_idle"));
+    return;
+  }
+  if (command == F("registro")) {
+    LogCapture::instance().dump();
     return;
   }
   if (command == F("coredebug on")) {

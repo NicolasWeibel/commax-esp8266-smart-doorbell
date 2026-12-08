@@ -9,7 +9,10 @@ This is an independent, unofficial project and is not affiliated with COMMAX.
 
 The latest published, hardware-tested release is **Stage 2 (`v0.2.0-stage2`)**.
 The `stage-3-complete-firmware` branch contains the connected firmware candidate:
-`1.0.0-stage3-rc1`.
+`1.3.1`, which adds to Stage 3 RC1 signed Wi-Fi updates and remote
+diagnostics ([OTA](docs/OTA.md)), the door camera photo in notifications
+([architecture](docs/ARCHITECTURE.md#door-camera-photo)) and the visit history
+shown in the hogarapp app ([architecture](docs/ARCHITECTURE.md#visit-history)).
 
 The corrected connected base has been tested over USB and with a real COMMAX.
 The candidate with local-time notification text has passed automated tests and
@@ -28,6 +31,7 @@ ESP8266 compilation; its final hardware check is pending. See
 - NTP-based local time and last-bell time/date in Spanish notification messages.
 - LittleFS persistence with certificate verification and restart recovery.
 - Serial diagnostics and aggregated repeated Wi-Fi outage logs.
+- Signed pull updates over Wi-Fi (RSA-2048), only while the doorbell is idle.
 
 Example messages:
 
@@ -37,9 +41,11 @@ Tocaron el timbre 3 veces en el último minuto. La última fue a las 16:43.
 Mientras estuvo sin conexión, tocaron el timbre 3 veces en una sola ocasión. La última fue ayer a las 22:37.
 ```
 
-If an event's time cannot be determined reliably, the message says so. This
-candidate has no camera/image integration, OTA updater or remote diagnostic
-server. Optional static notification links can be configured in `Secrets.h`.
+If an event's time cannot be determined reliably, the message says so. The first
+notification of a visit carries a photo from the door camera when it is ready
+within 5 seconds; otherwise it is added a few seconds later. The device never
+opens an inbound port: updates, diagnostics and the photo are all requested by
+the device. Optional static notification links can be configured in `Secrets.h`.
 
 ## Hardware and requirements
 

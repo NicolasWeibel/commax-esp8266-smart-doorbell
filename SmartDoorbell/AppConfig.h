@@ -4,13 +4,19 @@
 
 #include "AppTypes.h"
 
+// Monotonic build number. OTA installs only a strictly higher build whose image
+// carries this same number (anti-downgrade): bump it for every published image.
+// A macro so the image can embed it as text (see OtaUpdater.cpp).
+#define TIMBRE_FIRMWARE_BUILD 114
+
 namespace AppConfig {
 
 // Firmware identity
 constexpr char kFirmwareName[] = "COMMAX ESP8266 Smart Doorbell";
-constexpr char kFirmwareVersion[] = "1.0.0-stage3-rc1";
+constexpr char kFirmwareVersion[] = "1.3.1";
+constexpr uint32_t kFirmwareBuild = TIMBRE_FIRMWARE_BUILD;
 constexpr char kImplementationStage[] =
-    "Production candidate - quieter diagnostics, DHCP-only networking, and reliable text-only delivery";
+    "Production candidate - quieter diagnostics, DHCP-only networking, door camera photo, signed Wi-Fi updates, remote diagnostics and visit history";
 
 // Serial console and diagnostics
 constexpr uint32_t kSerialBaud = 115200;
@@ -91,6 +97,53 @@ constexpr uint32_t kWifiForcedRecycleCooldownMs = 120000;
 constexpr uint16_t kNtfyTlsReceiveBufferBytes = 512;
 constexpr uint16_t kNtfyTlsTransmitBufferBytes = 512;
 
+// Supabase (timbre-foto function and Storage). Its servers do not negotiate
+// small TLS fragments (MFLN) and send ~2.5 KB handshake records, so the receive
+// buffer is larger than ntfy's. OTA images are downloaded in ranges that keep
+// every record (headers included) inside this buffer.
+constexpr uint16_t kSupabaseTlsReceiveBufferBytes = 4096;
+constexpr uint16_t kSupabaseTlsTransmitBufferBytes = 512;
+
+// Door camera photo (timbre-foto function). The first notification of a
+// session asks for the photo, connects ntfy meanwhile (~6 s, the camera takes
+// ~4 s) and then waits up to kPhotoAfterConnectWaitSeconds more for the link;
+// if it is not ready the notification goes out without it and is updated (low
+// priority) when the photo arrives, for up to kPhotoGiveUpMs.
+constexpr uint8_t kPhotoAfterConnectWaitSeconds = 2;
+constexpr uint8_t kPhotoPollWaitSeconds = 4;
+// The serial/remote "prueba" waits longer for its follow-up photo.
+constexpr uint8_t kTestPhotoPollWaitSeconds = 8;
+// HTTP timeout = waiting time + this margin (TLS handshake and reply).
+constexpr uint16_t kPhotoHttpMarginMs = 4000;
+// Largest free block needed to open Supabase while ntfy stays connected.
+constexpr uint32_t kPhotoMinimumBlockWithNtfyBytes = 14336;
+constexpr uint32_t kPhotoGiveUpMs = 45000;
+constexpr uint32_t kPhotoPollRetryMs = 2000;
+constexpr uint8_t kPhotoMaxPollErrors = 3;
+// After a photo request without reply, notifications skip the photo for a while
+// instead of waiting for the network timeout again.
+constexpr uint32_t kPhotoBackoffAfterNoReplyMs = 600000;
+// Signed links are about 330 characters.
+constexpr uint16_t kPhotoUrlCapacity = 512;
+
+// Maintenance check (docs/OTA.md): OTA, health report, recent log lines and
+// remote commands. Runs only while the doorbell is idle; a bell press cancels a
+// download in progress.
+constexpr uint32_t kOtaFirstCheckDelayMs = 120000;
+constexpr uint32_t kRemoteCheckIntervalMs = 600000;
+// A finished visit brings the next check forward to this long after the
+// session ends (it already ended after 2 minutes of silence).
+constexpr uint32_t kVisitReportDelayMs = 60000;
+constexpr uint32_t kOtaRetryFailedVersionMs = 21600000;
+constexpr uint32_t kOtaRetryAfterCancelMs = 600000;
+// Short enough to keep a bell press waiting little during a download.
+constexpr uint16_t kOtaHttpTimeoutMs = 6000;
+constexpr uint16_t kOtaChunkBytes = 2048;
+constexpr uint32_t kOtaMinimumFreeHeapBytes = 24000;
+constexpr uint32_t kOtaMinimumFreeBlockBytes = 8192;
+constexpr uint32_t kOtaMinimumImageBytes = 65536;
+constexpr uint16_t kOtaUrlCapacity = 512;
+
 // Layered diagnostics remain available on demand. They are not executed
 // automatically in the production candidate.
 constexpr uint32_t kNetworkDiagnosticsAutomaticCooldownMs = 60000;
@@ -136,5 +189,8 @@ static_assert(kSessionEventQueueCapacity >= 4,
               "The session event queue is too small.");
 static_assert(kOfflineAfterFailures > kDegradedAfterFailures,
               "Offline must require more failures than degraded mode.");
+// Range body plus ~1 KB of response headers must fit in one TLS record buffer.
+static_assert(kOtaChunkBytes + 1536U <= kSupabaseTlsReceiveBufferBytes,
+              "OTA range chunks must fit in the Supabase TLS buffer.");
 
 }  // namespace AppConfig

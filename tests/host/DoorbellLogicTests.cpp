@@ -443,6 +443,33 @@ void recoveryCompletionImmediatePathsTest() {
 
 }  // namespace
 
+void photoRefreshRepublishesConfirmedNotificationTest() {
+  DeliveryManager deliveries;
+  deliveries.begin();
+  assert(deliveries.ensureSequence(NotificationStage::FirstMinute,
+                                   "p", 1, true, 100, true, 0));
+  DeliveryAttempt attempt{};
+
+  // Not yet confirmed: nothing to change, the pending attempt carries it.
+  assert(deliveries.requestRefresh("p", 0));
+  assert(deliveries.nextDue(0, attempt));
+  assert(attempt.firstSuccessfulPublish);
+  deliveries.recordSuccess(attempt, 1000);
+  assert(!deliveries.nextDue(5000, attempt));
+
+  // Confirmed: the photo arrives and the same notification is sent again,
+  // as an update (not audible), with the same count.
+  assert(deliveries.requestRefresh("p", 5000));
+  assert(deliveries.nextDue(5000, attempt));
+  assert(!attempt.firstSuccessfulPublish);
+  assert(attempt.requestCount == 1);
+  deliveries.recordSuccess(attempt, 6000);
+  assert(!deliveries.nextDue(7000, attempt));
+
+  // A sequence that is no longer queued cannot be refreshed.
+  assert(!deliveries.requestRefresh("otra", 7000));
+}
+
 int main() {
   wifiNoApLogAggregationTest();
   exactMinuteTransitionTest();
@@ -461,6 +488,7 @@ int main() {
   detectorOverflowDoesNotCreateFalseLongPulseTest();
   recoveryCompletionWaitsForInFlightInputTest();
   recoveryCompletionImmediatePathsTest();
+  photoRefreshRepublishesConfirmedNotificationTest();
   std::cout << "Doorbell logic tests passed.\n";
   return 0;
 }

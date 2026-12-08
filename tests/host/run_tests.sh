@@ -27,3 +27,17 @@ g++ -std=gnu++17 -Wall -Wextra -Werror \
   -o "$BUILD/message_formatter_tests"
 
 "$BUILD/message_formatter_tests"
+
+g++ -std=gnu++17 -Wall -Wextra -Werror \
+  -I"$ROOT/SmartDoorbell" \
+  "$ROOT/tests/host/FunctionProtocolTests.cpp" \
+  -o "$BUILD/function_protocol_tests"
+
+"$BUILD/function_protocol_tests"
+
+g++ -std=gnu++17 -Wall -Wextra -Werror \
+  -I"$ROOT/SmartDoorbell" \
+  "$ROOT/tests/host/VisitLogTests.cpp" \
+  -o "$BUILD/visit_log_tests"
+
+"$BUILD/visit_log_tests"

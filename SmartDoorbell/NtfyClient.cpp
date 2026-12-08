@@ -50,6 +50,37 @@ void NtfyClient::close() {
                  AppConfig::kVerboseOperationalLogs);
 }
 
+bool NtfyClient::warmUp(InputPump inputPump) {
+  NtfyPublishResult scratch{};
+  if (!endpointReady_ || !validateEnvironment(scratch)) {
+    return false;
+  }
+  if (httpReady_ && http_.connected()) {
+    return true;
+  }
+  String path = basePath_;
+  path += F("/v1/health");
+  if (!ensureTransport(path, scratch)) {
+    return false;
+  }
+  if (inputPump != nullptr) {
+    inputPump();
+  }
+  const int code = http_.GET();
+  if (code > 0) {
+    http_.getString();
+  }
+  if (inputPump != nullptr) {
+    inputPump();
+  }
+  lastActivityMs_ = millis();
+  if (code != HTTP_CODE_OK || !http_.connected()) {
+    resetTransport(F("warmup_failed"), true);
+    return false;
+  }
+  return true;
+}
+
 const String& NtfyClient::host() const {
   return host_;
 }
@@ -61,7 +92,8 @@ uint16_t NtfyClient::port() const {
 NtfyPublishResult NtfyClient::publish(const DeliveryAttempt& attempt,
                                       const String& title,
                                       const String& message,
-                                      InputPump inputPump) {
+                                      InputPump inputPump,
+                                      const char* attachUrl) {
   const uint32_t startedMs = millis();
   NtfyPublishResult result{};
   result.tcpTimeWaitBefore = TcpDiagnostics::snapshot().timeWaitPcbs;
@@ -77,7 +109,7 @@ NtfyPublishResult NtfyClient::publish(const DeliveryAttempt& attempt,
   }
 
   const String path = publishPath(attempt.sequenceId);
-  result = postOnce(attempt, title, message, path, inputPump);
+  result = postOnce(attempt, title, message, path, inputPump, attachUrl);
 
   // A keep-alive socket can be closed by the remote endpoint between updates.
   // Retry exactly once with a fully rebuilt client only when the failed request
@@ -93,7 +125,7 @@ NtfyPublishResult NtfyClient::publish(const DeliveryAttempt& attempt,
     cooperativeDelay(AppConfig::kNtfyFreshReconnectDelayMs, inputPump);
 
     NtfyPublishResult retry =
-        postOnce(attempt, title, message, path, inputPump);
+        postOnce(attempt, title, message, path, inputPump, attachUrl);
     const String freshError = retry.error;
     retry.reconnectAttempted = true;
     retry.reconnectSucceeded = retry.success;
@@ -244,7 +276,8 @@ void NtfyClient::configureHttpClient() {
 }
 
 void NtfyClient::addRequestHeaders(const DeliveryAttempt& attempt,
-                                   const String& title) {
+                                   const String& title,
+                                   const char* attachUrl) {
   http_.addHeader(F("Content-Type"), F("text/plain; charset=utf-8"));
   http_.addHeader(F("Title"), title);
   http_.addHeader(F("Priority"), priority(attempt));
@@ -255,13 +288,19 @@ void NtfyClient::addRequestHeaders(const DeliveryAttempt& attempt,
   if (Secrets::kNtfyAction[0] != '\0') {
     http_.addHeader(F("Actions"), Secrets::kNtfyAction);
   }
+  if (attachUrl != nullptr && attachUrl[0] != '\0') {
+    // The phones download the photo straight from Supabase Storage.
+    http_.addHeader(F("Attach"), attachUrl);
+    http_.addHeader(F("Filename"), F("timbre.jpg"));
+  }
 }
 
 NtfyPublishResult NtfyClient::postOnce(const DeliveryAttempt& attempt,
                                        const String& title,
                                        const String& message,
                                        const String& path,
-                                       InputPump inputPump) {
+                                       InputPump inputPump,
+                                       const char* attachUrl) {
   NtfyPublishResult result{};
   const uint32_t startedMs = millis();
   result.tcpTimeWaitBefore = TcpDiagnostics::snapshot().timeWaitPcbs;
@@ -273,7 +312,7 @@ NtfyPublishResult NtfyClient::postOnce(const DeliveryAttempt& attempt,
   }
 
   result.connectionReused = http_.connected();
-  addRequestHeaders(attempt, title);
+  addRequestHeaders(attempt, title, attachUrl);
 
   if (inputPump != nullptr) {
     inputPump();
@@ -288,6 +327,9 @@ NtfyPublishResult NtfyClient::postOnce(const DeliveryAttempt& attempt,
   Serial.print(result.connectionReused ? F("reused") : F("new"));
   Serial.print(F(" | generation="));
   Serial.print(transportGeneration_);
+  Serial.print(F(" | photo="));
+  Serial.print(attachUrl != nullptr && attachUrl[0] != '\0' ? F("yes")
+                                                              : F("no"));
   Serial.print(F(" | tcp_time_wait="));
   Serial.println(result.tcpTimeWaitBefore);
 

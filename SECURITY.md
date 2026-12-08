@@ -24,7 +24,11 @@ A useful report includes:
 - real device and channel identifiers;
 - private IP addresses or network topology;
 - photographs from the installation;
-- unsanitized serial logs or API responses.
+- unsanitized serial logs or API responses;
+- the OTA signing private key (kept outside the repository, see `docs/OTA.md`);
+- built firmware images, which embed `Secrets.h`;
+- log lines sent to the function (`timbre_registros`), which can contain
+  network details: they stay in the private backend.
 
 `Secrets.example.h` must contain placeholders only.
 
@@ -38,7 +42,7 @@ A useful report includes:
 
 ## Device security model
 
-The planned firmware will make outbound HTTPS connections only. It should not expose a web server, open router ports, or disable TLS verification in production. Notification failures must not disable local bell detection.
+The firmware makes outbound HTTPS connections only. It does not expose a web server, open router ports, or disable TLS verification in production. Updates are pulled, never pushed, and installed only with a valid RSA-2048 signature and a higher build number. Notification and update failures must not disable local bell detection.
 
 ## Privacy
 

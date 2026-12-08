@@ -34,6 +34,11 @@ class DeliveryManager {
                      uint64_t nowMs);
   bool supersedeSequence(const char* sequenceId,
                          uint32_t* confirmedCount = nullptr);
+  // Publishes the sequence again as soon as possible (for example, to add the
+  // camera photo to a notification already sent). False if it is no longer
+  // queued. A notification not yet confirmed needs nothing: its next attempt
+  // already carries the new content.
+  bool requestRefresh(const char* sequenceId, uint64_t nowMs);
 
   bool nextDue(uint64_t nowMs, DeliveryAttempt& attempt) const;
   void recordSuccess(const DeliveryAttempt& attempt, uint64_t nowMs);
@@ -45,6 +50,8 @@ class DeliveryManager {
   DeliveryStatus status(uint64_t nowMs) const;
   bool hasPendingJobs() const;
   bool hasDueJob(uint64_t nowMs) const;
+  // A notification whose first (audible) publication is not confirmed yet.
+  bool hasUnconfirmedJob() const;
   bool containsSequence(const char* sequenceId) const;
   DeliveryAggregate collapseUnreported();
 

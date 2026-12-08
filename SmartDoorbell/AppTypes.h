@@ -1,6 +1,12 @@
 #pragma once
 
 #include <Arduino.h>
+
+// Every module logs through Serial; this redirects it to the remote log tee.
+// Host tests (tests/host) use their own Arduino stub without it.
+#ifdef ARDUINO
+#include "LogCapture.h"
+#endif
 #include <time.h>
 
 // -----------------------------------------------------------------------------

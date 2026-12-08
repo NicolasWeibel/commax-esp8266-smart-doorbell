@@ -20,13 +20,21 @@ class NtfyClient {
                       time_t currentEpoch);
   void tick(uint64_t nowMs, bool wifiConnected);
   void close();
+  // Opens the connection ahead of a publication (a tiny GET of /v1/health:
+  // HTTPClient only keeps a connection after a response). The ntfy.sh
+  // handshake takes about 6 s on this device and its sessions cannot be
+  // resumed, so the controller overlaps it with the camera photo. True when a
+  // reusable connection is open.
+  bool warmUp(InputPump inputPump = nullptr);
   const String& host() const;
   uint16_t port() const;
 
+  // attachUrl: optional signed link to the door camera photo (X-Attach).
   NtfyPublishResult publish(const DeliveryAttempt& attempt,
                             const String& title,
                             const String& message,
-                            InputPump inputPump = nullptr);
+                            InputPump inputPump = nullptr,
+                            const char* attachUrl = nullptr);
 
  private:
   bool validateEndpoint(const String& baseUrl);
@@ -37,12 +45,14 @@ class NtfyClient {
   bool ensureTransport(const String& path, NtfyPublishResult& result);
   void configureHttpClient();
   void addRequestHeaders(const DeliveryAttempt& attempt,
-                         const String& title);
+                         const String& title,
+                         const char* attachUrl);
   NtfyPublishResult postOnce(const DeliveryAttempt& attempt,
                              const String& title,
                              const String& message,
                              const String& path,
-                             InputPump inputPump);
+                             InputPump inputPump,
+                             const char* attachUrl);
   bool isReconnectableFailure(NtfyResultCode code) const;
   void resetTransport(const __FlashStringHelper* reason,
                       bool abortSocket,

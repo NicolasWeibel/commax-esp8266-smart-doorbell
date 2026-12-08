@@ -1,7 +1,9 @@
 #include "DoorbellController.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <new>
 
 extern "C" {
 #include <user_interface.h>
@@ -14,7 +16,7 @@ extern "C" {
 #include "Secrets.h"
 
 DoorbellController::DoorbellController()
-    : ntfy_(tls_), networkDiagnostics_(tls_) {}
+    : ntfy_(tls_), ota_(tls_), photos_(tls_), networkDiagnostics_(tls_) {}
 
 void DoorbellController::begin() {
   const uint64_t now = clock_.nowMs();
@@ -24,6 +26,9 @@ void DoorbellController::begin() {
   const bool filesystemReady = store_.begin();
   const bool tlsReady = tls_.begin(filesystemReady);
   const bool endpointReady = ntfy_.begin();
+  const bool otaReady = ota_.begin(now);
+  ota_.attachVisits(&visits_);
+  photoEnabled_ = PhotoClient::configured();
 
   timeKeeper_.begin(now);
   sessions_.begin();
@@ -65,6 +70,12 @@ void DoorbellController::begin() {
   Serial.print(tls_.certificateCount());
   Serial.print(F(" | endpoint="));
   Serial.println(endpointReady ? F("ready") : F("invalid"));
+  Serial.print(F("[INFO] OTA | configured="));
+  Serial.print(otaReady ? F("yes") : F("no"));
+  Serial.print(F(" | build="));
+  Serial.print(AppConfig::kFirmwareBuild);
+  Serial.print(F(" | photo="));
+  Serial.println(photoEnabled_ ? F("yes") : F("no"));
   Serial.print(F("[INFO] RESTORE | record="));
   Serial.print(loadedRecordValid_ ? F("valid") : F("none"));
   Serial.print(F(" | migrated_v3="));
@@ -98,8 +109,10 @@ void DoorbellController::tick(InputPump inputPump,
     sessions_.tick(now);
     processSessionEvents(now);
     processDelivery(clock_.nowMs(), inputPump);
+    processPhoto(clock_.nowMs(), inputPump, inputActivityProbe);
   }
   ntfy_.tick(clock_.nowMs(), wifi_.connected());
+  processOta(clock_.nowMs(), inputPump, inputActivityProbe);
 
   if (stateDirty_) {
     persistState();
@@ -107,8 +120,366 @@ void DoorbellController::tick(InputPump inputPump,
   printServiceStatus(clock_.nowMs());
 }
 
+bool DoorbellController::idleForMaintenance(
+    InputActivityProbe inputActivityProbe) const {
+  return configurationValid_ && wifi_.connected() && timeKeeper_.valid() &&
+         connectivity_.status().state == ConnectivityState::Online &&
+         !offlineSummary_.active() && !sessionRestorePending_ &&
+         !sessions_.status().active && !deliveries_.hasPendingJobs() &&
+         !networkOperationActive_ &&
+         (inputActivityProbe == nullptr || !inputActivityProbe());
+}
+
+void DoorbellController::processOta(uint64_t nowMs,
+                                    InputPump inputPump,
+                                    InputActivityProbe inputActivityProbe) {
+  // A restart to free memory waits until the queued visits went out with a
+  // check (they live in RAM only) and a requested test or log upload ran;
+  // meanwhile the checks go on as usual.
+  const bool memoryRestart = ota_.restartForMemoryPending() &&
+                             visits_.empty() && !testRequested_ &&
+                             !ota_.logUploadPending();
+  const bool restart =
+      ota_.restartPending() || remoteRestartRequested_ || memoryRestart;
+  if ((!restart && !testRequested_ && !ota_.due(nowMs)) ||
+      !idleForMaintenance(inputActivityProbe)) {
+    return;
+  }
+
+  if (restart) {
+    // A new image is already verified and staged; eboot copies it on boot.
+    if (stateDirty_ && !persistState()) {
+      return;
+    }
+    Serial.println(ota_.restartPending()
+                       ? F("[INFO] OTA | restarting_into_new_build")
+                       : (remoteRestartRequested_
+                              ? F("[INFO] REMOTE | restarting")
+                              : F("[INFO] OTA | restarting_to_free_memory")));
+    ntfy_.close();
+    Serial.flush();
+    delay(100);
+    ESP.restart();
+    return;
+  }
+
+  if (testRequested_) {
+    testRequested_ = false;
+    runTestNotification(nowMs, inputPump, inputActivityProbe);
+    return;
+  }
+
+
+  // Frees the ntfy TLS buffers before opening the Supabase connection.
+  ntfy_.close();
+  networkOperationActive_ = true;
+  ota_.run(nowMs, timeKeeper_.nowEpoch(nowMs), inputPump,
+           inputActivityProbe);
+  finishNetworkOperation();
+  handleRemoteCommand(clock_.nowMs());
+}
+
+void DoorbellController::finishNetworkOperation() {
+  networkOperationActive_ = false;
+  if (persistenceDeferredDuringNetwork_) {
+    Serial.println(F("[INFO] PERSISTENCE | deferred_state_ready_to_flush"));
+    persistenceDeferredDuringNetwork_ = false;
+  }
+}
+
+void DoorbellController::handleRemoteCommand(uint64_t nowMs) {
+  switch (ota_.takeCommand()) {
+    case FunctionProtocol::Command::None:
+      return;
+    case FunctionProtocol::Command::Logs:
+      Serial.println(F("[INFO] REMOTE | command=logs"));
+      ota_.printStatus(nowMs);
+      ota_.requestLogUpload(nowMs);
+      return;
+    case FunctionProtocol::Command::Test:
+      Serial.println(F("[INFO] REMOTE | command=prueba"));
+      testRequested_ = true;
+      return;
+    case FunctionProtocol::Command::Ota:
+      Serial.println(F("[INFO] REMOTE | command=ota"));
+      ota_.requestCheck(nowMs);
+      return;
+    case FunctionProtocol::Command::Restart:
+      Serial.println(F("[INFO] REMOTE | command=reiniciar"));
+      remoteRestartRequested_ = true;
+      return;
+    case FunctionProtocol::Command::Unknown:
+      Serial.println(F("[WARN] REMOTE | unknown_command"));
+      return;
+  }
+}
+
+void DoorbellController::requestTestNotification() {
+  testRequested_ = true;
+}
+
+void DoorbellController::runTestNotification(
+    uint64_t nowMs,
+    InputPump inputPump,
+    InputActivityProbe inputActivityProbe) {
+  if (!photoEnabled_) {
+    Serial.println(F("[WARN] TEST | photo_not_configured"));
+    return;
+  }
+  char sequenceId[64]{};
+  std::snprintf(sequenceId, sizeof(sequenceId), "db-%06lx-%08lx-%lu-t",
+                static_cast<unsigned long>(ESP.getChipId()),
+                static_cast<unsigned long>(bootNonce_),
+                static_cast<unsigned long>(++sequenceCounter_));
+  Serial.print(F("[INFO] TEST | begin | sequence="));
+  Serial.println(sequenceId);
+
+  networkOperationActive_ = true;
+  const uint32_t startedMs = millis();
+  // Same path as the first notification of a bell.
+  String url;
+  const FunctionProtocol::PhotoState first =
+      fetchPhoto(sequenceId, nowMs, inputPump, url);
+  const bool firstReady = first == FunctionProtocol::PhotoState::Ready;
+
+  // Same shape as a real first notification, but not urgent: low priority.
+  DeliveryAttempt attempt{};
+  attempt.valid = true;
+  attempt.stage = NotificationStage::FirstMinute;
+  attempt.requestCount = 1;
+  attempt.firstSuccessfulPublish = true;
+  attempt.urgent = false;
+  attempt.startedMs = nowMs;
+  std::strncpy(attempt.sequenceId, sequenceId,
+               sizeof(attempt.sequenceId) - 1U);
+  const String title = F("Prueba del sistema");
+  const String message = F("Prueba técnica, ignorar.");
+  const NtfyPublishResult sent = ntfy_.publish(
+      attempt, title, message, inputPump, firstReady ? url.c_str() : nullptr);
+  const uint32_t notifiedMs = millis() - startedMs;
+
+  // A bell during the test (queued by the publish input pump) goes first: the
+  // follow-up wait is skipped.
+  const bool bellWaiting = deliveries_.hasPendingJobs() ||
+                           sessions_.status().active ||
+                           (inputActivityProbe != nullptr &&
+                            inputActivityProbe());
+  bool updated = false;
+  if (sent.success && first == FunctionProtocol::PhotoState::Pending &&
+      !bellWaiting) {
+    const PhotoClient::Result later = photos_.request(
+        "consultar", sequenceId, AppConfig::kTestPhotoPollWaitSeconds,
+        timeKeeper_.nowEpoch(clock_.nowMs()), url);
+    if (later.state == FunctionProtocol::PhotoState::Ready) {
+      attempt.firstSuccessfulPublish = false;
+      updated =
+          ntfy_.publish(attempt, title, message, inputPump, url.c_str())
+              .success;
+    }
+  }
+  photos_.close();
+  finishNetworkOperation();
+
+  Serial.print(F("[INFO] TEST | done | photo_in_first="));
+  Serial.print(firstReady ? F("yes") : F("no"));
+  Serial.print(F(" | notified_ms="));
+  Serial.print(notifiedMs);
+  Serial.print(F(" | ntfy="));
+  Serial.print(sent.success ? F("ok") : F("failed"));
+  Serial.print(F(" | ntfy_ms="));
+  Serial.print(sent.totalMs);
+  Serial.print(F(" | photo_update="));
+  Serial.println(updated ? F("yes") : F("no"));
+}
+
+bool DoorbellController::photoEligible(const DeliveryAttempt& attempt,
+                                       uint64_t nowMs) const {
+  // Only the first publication of a bell notification asks for a photo; the
+  // offline summary is about past presses.
+  return photoEnabled_ && attempt.firstSuccessfulPublish &&
+         nowMs >= photoBackoffUntilMs_ &&
+         (attempt.stage == NotificationStage::FirstMinute ||
+          attempt.stage == NotificationStage::Insistence) &&
+         (photoTrack_ == PhotoTrack::None ||
+          std::strncmp(photoSequenceId_, attempt.sequenceId,
+                       sizeof(photoSequenceId_)) != 0);
+}
+
+void DoorbellController::makeRoomForSupabase() {
+  // Both connections fit (measured 12.7 KB left), but not with a fragmented
+  // heap: then ntfy is closed and reconnects for the publication.
+  if (ESP.getMaxFreeBlockSize() < AppConfig::kPhotoMinimumBlockWithNtfyBytes) {
+    ntfy_.close();
+  }
+}
+
+FunctionProtocol::PhotoState DoorbellController::fetchPhoto(
+    const char* sequenceId,
+    uint64_t nowMs,
+    InputPump inputPump,
+    String& url) {
+  // The ntfy.sh handshake (~6 s) overlaps with the camera (~4 s): ask for the
+  // photo without waiting, connect ntfy while the function takes it, then ask
+  // for the link on the connection that is still open.
+  const uint32_t startedMs = millis();
+  makeRoomForSupabase();
+  // The insistence photo names its session (the first notification); both
+  // carry the presses so far, so the app shows them at once.
+  const SessionStatus session = sessions_.status();
+  const bool isInsistence =
+      session.active && std::strncmp(session.insistenceSequenceId, sequenceId,
+                                     sizeof(session.insistenceSequenceId)) == 0;
+  const bool isFirst =
+      session.active && std::strncmp(session.firstSequenceId, sequenceId,
+                                     sizeof(session.firstSequenceId)) == 0;
+  PhotoClient::Result result = photos_.request(
+      "pedir", sequenceId, 0, timeKeeper_.nowEpoch(nowMs), url, true,
+      isInsistence ? session.firstSequenceId : nullptr,
+      isInsistence || isFirst ? session.totalPresses : 0U);
+  if (inputPump != nullptr) {
+    inputPump();
+  }
+  if (result.state == FunctionProtocol::PhotoState::Pending &&
+      !result.transportError) {
+    const uint32_t connectStartedMs = millis();
+    const bool ntfyReady = ntfy_.warmUp(inputPump);
+    Serial.print(F("[INFO] PHOTO | ntfy_connected="));
+    Serial.print(ntfyReady ? F("yes") : F("no"));
+    Serial.print(F(" | ms="));
+    Serial.println(millis() - connectStartedMs);
+    result = photos_.request("consultar", sequenceId,
+                             AppConfig::kPhotoAfterConnectWaitSeconds,
+                             timeKeeper_.nowEpoch(clock_.nowMs()), url);
+    if (inputPump != nullptr) {
+      inputPump();
+    }
+  }
+  photos_.close();
+  Serial.print(F("[INFO] PHOTO | first_notification_ready_ms="));
+  Serial.println(millis() - startedMs);
+
+  if (result.transportError) {
+    // Without a reply the network or the function is struggling: the next
+    // notifications skip the photo instead of waiting again. The request may
+    // still have reached the function, so the photo can still be added later.
+    photoBackoffUntilMs_ =
+        clock_.nowMs() + AppConfig::kPhotoBackoffAfterNoReplyMs;
+    Serial.println(F("[WARN] PHOTO | no_reply | next_notifications_skip_photo=10min"));
+    return FunctionProtocol::PhotoState::Pending;
+  }
+  return result.state;
+}
+
+void DoorbellController::requestPhoto(const char* sequenceId,
+                                      uint64_t nowMs,
+                                      InputPump inputPump) {
+  clearPhoto();
+  std::strncpy(photoSequenceId_, sequenceId, sizeof(photoSequenceId_) - 1U);
+  photoRequestedMs_ = nowMs;
+
+  String url;
+  const FunctionProtocol::PhotoState state =
+      fetchPhoto(sequenceId, nowMs, inputPump, url);
+  if (state == FunctionProtocol::PhotoState::Ready) {
+    photoUrl_ = url;
+    photoTrack_ = PhotoTrack::Ready;
+  } else if (state == FunctionProtocol::PhotoState::Pending) {
+    // Sent without the photo now; processPhoto() adds it when it is ready.
+    photoTrack_ = PhotoTrack::Pending;
+    photoNextPollMs_ = clock_.nowMs();
+  } else {
+    photoTrack_ = PhotoTrack::Failed;
+  }
+}
+
+void DoorbellController::processPhoto(uint64_t nowMs,
+                                      InputPump inputPump,
+                                      InputActivityProbe inputActivityProbe) {
+  if (photoTrack_ == PhotoTrack::None) {
+    return;
+  }
+  if (!deliveries_.containsSequence(photoSequenceId_)) {
+    // The notification is finished: nothing left to attach the photo to.
+    clearPhoto();
+    return;
+  }
+  if (photoTrack_ != PhotoTrack::Pending || nowMs < photoNextPollMs_) {
+    return;
+  }
+  if (nowMs - photoRequestedMs_ >= AppConfig::kPhotoGiveUpMs) {
+    photoTrack_ = PhotoTrack::Failed;
+    Serial.println(F("[INFO] PHOTO | gave_up"));
+    return;
+  }
+  // Notifications go first (including retries of one not yet confirmed), and a
+  // press in progress is never delayed.
+  const ConnectivityState connectionState = connectivity_.status().state;
+  if (connectionState == ConnectivityState::Offline ||
+      connectionState == ConnectivityState::Recovering ||
+      !configurationValid_ || !wifi_.connected() || !timeKeeper_.valid() ||
+      !tls_.ready() || deliveries_.hasDueJob(nowMs) ||
+      deliveries_.hasUnconfirmedJob() ||
+      (inputActivityProbe != nullptr && inputActivityProbe())) {
+    return;
+  }
+
+  // The ntfy connection stays open when memory allows, so the update with the
+  // photo does not pay the ntfy handshake again.
+  makeRoomForSupabase();
+  networkOperationActive_ = true;
+  String url;
+  const PhotoClient::Result result = photos_.request(
+      "consultar", photoSequenceId_, AppConfig::kPhotoPollWaitSeconds,
+      timeKeeper_.nowEpoch(nowMs), url);
+  if (inputPump != nullptr) {
+    inputPump();
+  }
+  finishNetworkOperation();
+
+  const uint64_t after = clock_.nowMs();
+  if (result.state == FunctionProtocol::PhotoState::Ready) {
+    photoUrl_ = url;
+    photoTrack_ = PhotoTrack::Ready;
+    // Sends the same notification again with the photo (low priority).
+    const bool queued = deliveries_.requestRefresh(photoSequenceId_, after);
+    Serial.print(F("[INFO] PHOTO | update_queued="));
+    Serial.println(queued ? F("yes") : F("no"));
+  } else if (result.state == FunctionProtocol::PhotoState::Pending) {
+    photoNextPollMs_ = after;
+  } else if (result.transportError &&
+             ++photoPollErrors_ < AppConfig::kPhotoMaxPollErrors) {
+    photoNextPollMs_ = after + AppConfig::kPhotoPollRetryMs;
+  } else {
+    photoTrack_ = PhotoTrack::Failed;
+  }
+}
+
+const char* DoorbellController::photoUrlFor(const char* sequenceId) const {
+  return photoTrack_ == PhotoTrack::Ready &&
+                 std::strncmp(photoSequenceId_, sequenceId,
+                              sizeof(photoSequenceId_)) == 0
+             ? photoUrl_.c_str()
+             : nullptr;
+}
+
+void DoorbellController::clearPhoto() {
+  photoTrack_ = PhotoTrack::None;
+  photoSequenceId_[0] = '\0';
+  photoUrl_ = String();
+  photoPollErrors_ = 0;
+}
+
+void DoorbellController::requestOtaCheck() {
+  ota_.requestCheck(clock_.nowMs());
+}
+
+void DoorbellController::printOtaStatus() {
+  ota_.printStatus(clock_.nowMs());
+}
+
 void DoorbellController::onValidBell() {
   uint64_t now = clock_.nowMs();
+  ota_.requestCancel();
 
   const ConnectivityState connectionState = connectivity_.status().state;
   if (offlineSummary_.active() ||
@@ -153,6 +524,7 @@ void DoorbellController::onValidBell() {
   const BellSessionResult result = sessions_.onValidBell(
       now, epochValid, epoch, newSequenceId);
   const SessionStatus after = sessions_.status();
+  trackVisit(after, result == BellSessionResult::StartedInsistence);
 
   bool queued = false;
   switch (result) {
@@ -416,9 +788,11 @@ void DoorbellController::restorePersistedSessionIfPossible(uint64_t nowMs) {
   if (restored) {
     Serial.print(F("[INFO] RESTORE | active_session=yes | total="));
     Serial.println(sessions_.status().totalPresses);
+    trackVisit(sessions_.status(), false);
   } else {
     Serial.println(F("[INFO] RESTORE | active_session=expired_or_unknown"));
     const PersistentSessionState& old = loadedRecord_.session;
+    queuePersistedVisit(old, nowMs);
     const NotificationStage stage =
         static_cast<SessionPhase>(old.phase) == SessionPhase::Insistence
             ? NotificationStage::Insistence
@@ -457,6 +831,7 @@ void DoorbellController::abandonUnrestorableSession(uint64_t nowMs) {
       old.lastPressEpochValid != 0U,
       static_cast<time_t>(old.lastPressEpoch),
       nowMs);
+  queuePersistedVisit(old, nowMs);
   sessions_.reset();
   sessionRestorePending_ = false;
   stateDirty_ = true;
@@ -482,6 +857,7 @@ void DoorbellController::processSessionEvents(uint64_t nowMs) {
                                 nowMs);
       Serial.print(F("[INFO] SESSION | expired_after_silence | total="));
       Serial.println(event.totalPresses);
+      finishVisit(nowMs);
     }
     stateDirty_ = true;
   }
@@ -521,8 +897,11 @@ void DoorbellController::processDelivery(uint64_t nowMs,
   Serial.println(F(" | transport=ESP8266HTTPClient | connection=keep-alive"));
 
   networkOperationActive_ = true;
-  const NtfyPublishResult result =
-      ntfy_.publish(attempt, title, message, inputPump);
+  if (photoEligible(attempt, nowMs)) {
+    requestPhoto(attempt.sequenceId, nowMs, inputPump);
+  }
+  const NtfyPublishResult result = ntfy_.publish(
+      attempt, title, message, inputPump, photoUrlFor(attempt.sequenceId));
 
   if (inputPump != nullptr) {
     inputPump();
@@ -680,6 +1059,7 @@ void DoorbellController::processOfflineRecovery(
       Serial.print(F(" | retry_in_ms="));
       Serial.println(AppConfig::kNotificationUpdateIntervalMs);
     } else {
+      queueOfflineVisit(clock_.nowMs());
       offlineSummary_.clear();
       connectivity_.recordPublishSuccess(clock_.nowMs());
       nextOfflineRecoveryAttemptMs_ = 0;
@@ -797,6 +1177,7 @@ void DoorbellController::processOfflineRecovery(
       Serial.print(F(" | retry_in_ms="));
       Serial.println(AppConfig::kNotificationUpdateIntervalMs);
     } else {
+      queueOfflineVisit(clock_.nowMs());
       offlineSummary_.clear();
       connectivity_.recordPublishSuccess(clock_.nowMs());
       nextOfflineRecoveryAttemptMs_ = 0;
@@ -987,6 +1368,107 @@ bool DoorbellController::persistState() {
     Serial.println(stateSaveFailures_);
   }
   return saved;
+}
+
+namespace {
+
+uint32_t visitEpoch(bool valid, time_t epoch) {
+  return valid && epoch > 0 && epoch < static_cast<time_t>(0xffffffffUL)
+             ? static_cast<uint32_t>(epoch)
+             : 0U;
+}
+
+}  // namespace
+
+void DoorbellController::trackVisit(const SessionStatus& session,
+                                    bool startedInsistence) {
+  if (std::strncmp(visitDraft_.sequence, session.firstSequenceId,
+                   sizeof(visitDraft_.sequence)) != 0) {
+    // A new session (or one restored after a restart, whose presses before
+    // the insistence are unknown).
+    visitDraft_.clear();
+    if (!VisitRecord::copySequence(visitDraft_.sequence,
+                                   session.firstSequenceId)) {
+      visitDraft_.clear();
+      return;
+    }
+  }
+  if (!VisitRecord::copySequence(visitDraft_.insistence,
+                                 session.insistenceSequenceId)) {
+    visitDraft_.insistence[0] = '\0';
+  }
+  visitDraft_.firstEpoch =
+      visitEpoch(session.firstPressEpochValid, session.firstPressEpoch);
+  visitDraft_.lastEpoch =
+      visitEpoch(session.lastPressEpochValid, session.lastPressEpoch);
+  visitDraft_.presses = visitCount(session.totalPresses);
+  if (startedInsistence && session.totalPresses > 0U) {
+    visitDraft_.firstPresses = visitCount(session.totalPresses - 1U);
+  }
+}
+
+void DoorbellController::finishVisit(uint64_t nowMs) {
+  if (!visitDraft_.valid()) {
+    return;
+  }
+  if (visitDraft_.insistence[0] == '\0') {
+    visitDraft_.firstPresses = visitDraft_.presses;
+  }
+  queueVisit(visitDraft_, nowMs);
+  visitDraft_.clear();
+}
+
+void DoorbellController::queuePersistedVisit(const PersistentSessionState& old,
+                                             uint64_t nowMs) {
+  if (old.active == 0U) {
+    return;
+  }
+  VisitRecord visit{};
+  if (!VisitRecord::copySequence(visit.sequence, old.firstSequenceId) ||
+      !VisitRecord::copySequence(visit.insistence, old.insistenceSequenceId)) {
+    return;
+  }
+  visit.firstEpoch = visitEpoch(old.firstPressEpochValid != 0U,
+                                static_cast<time_t>(old.firstPressEpoch));
+  visit.lastEpoch = visitEpoch(old.lastPressEpochValid != 0U,
+                               static_cast<time_t>(old.lastPressEpoch));
+  visit.presses = visitCount(old.totalPresses);
+  visit.firstPresses = visit.insistence[0] == '\0' ? visit.presses : 0U;
+  queueVisit(visit, nowMs);
+  if (std::strncmp(visitDraft_.sequence, visit.sequence,
+                   sizeof(visitDraft_.sequence)) == 0) {
+    visitDraft_.clear();
+  }
+}
+
+void DoorbellController::queueOfflineVisit(uint64_t nowMs) {
+  const OfflineSummaryStatus summary = offlineSummary_.status();
+  if (summary.totalPresses == 0U) {
+    return;
+  }
+  VisitRecord visit{};
+  if (!VisitRecord::copySequence(visit.sequence, summary.sequenceId)) {
+    return;
+  }
+  visit.lastEpoch = visitEpoch(
+      summary.lastBellTimeQuality == LastBellTimeQuality::ExactEpoch,
+      summary.lastBellEpoch);
+  visit.presses = visitCount(summary.totalPresses);
+  visit.occasions = visitCount(summary.occasionCount);
+  queueVisit(visit, nowMs);
+}
+
+void DoorbellController::queueVisit(const VisitRecord& visit, uint64_t nowMs) {
+  visits_.push(visit);
+  // Reported shortly after (the check waits for the doorbell to be idle), so
+  // the app shows the counts within a few minutes.
+  ota_.requestCheckBy(nowMs + AppConfig::kVisitReportDelayMs);
+  Serial.print(F("[INFO] VISITS | queued | presses="));
+  Serial.print(visit.presses);
+  Serial.print(F(" | insistence="));
+  Serial.print(visit.insistence[0] != '\0' ? F("yes") : F("no"));
+  Serial.print(F(" | pending="));
+  Serial.println(visits_.count());
 }
 
 void DoorbellController::generateSequenceId(NotificationStage stage,

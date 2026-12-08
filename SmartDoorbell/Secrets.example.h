@@ -17,6 +17,12 @@ constexpr char kNtfyClickUrl[] = "imoulife://open.webview";
 constexpr char kNtfyAction[] =
     "view, Abrir Imou, imoulife://open.webview";
 
+// hogarapp "timbre-foto" Supabase function: OTA checks (and, later, door
+// photos). Empty strings disable OTA. The key is TIMBRE_CLAVE of the function.
+constexpr char kTimbreFunctionUrl[] =
+    "https://YOUR_PROJECT_REF.supabase.co/functions/v1/timbre-foto";
+constexpr char kTimbreKey[] = "YOUR_TIMBRE_CLAVE";
+
 // Argentina: ART3. This is UTC-3 all year.
 constexpr char kTimeZone[] = "ART3";
 

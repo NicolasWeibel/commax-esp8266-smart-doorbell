@@ -79,9 +79,81 @@ v3 format. The record includes session, delivery jobs and offline summary state.
 `TlsManager` requires a valid clock and the LittleFS certificate store.
 `NtfyClient` uses ESP8266HTTPClient/BearSSL with connection reuse and certificate
 verification. Its idle interval stays in the 32-bit `millis()` domain, avoiding
-premature socket closure after rollover. Notification bodies remain text; optional
-static click/action links do not implement a camera API.
+premature socket closure after rollover. Notification bodies remain text; the
+camera photo travels as a link (`Attach`), never through the device.
 
 Operational logs identify a notification sequence rather than printing its private
-topic path. Serial commands provide network diagnostics; the current firmware
-does not expose an inbound diagnostic server or OTA update service.
+topic path. Serial commands provide network diagnostics; the firmware does not
+expose an inbound diagnostic or update server.
+
+## Door camera photo
+
+The hogarapp `timbre-foto` function takes the photo from the door camera, stores
+it in a private bucket and returns a signed link; the phones download it from
+Supabase (contract and timings in hogarapp `docs/timbre.md`). `PhotoClient` talks
+to the function; `DoorbellController` decides when:
+
+Measured on the device: a new ntfy.sh connection takes about 6.2 s (its chain is
+verified with several P-384 ECDSA signatures, and ntfy.sh does not resume TLS
+sessions); a Supabase one takes 2.5 s, or 0.1 s when its session is resumed
+(`TlsManager::configureSupabase`); the camera takes about 4 s. So the first
+publication of a session (or of its insistence stage) overlaps them:
+
+1. `pedir` without waiting: the function starts taking the photo. The Supabase
+   connection stays open.
+2. `NtfyClient::warmUp()` opens the ntfy connection (a tiny `GET /v1/health`,
+   since HTTPClient only keeps a connection after a response) while the camera
+   works.
+3. `consultar` on the open Supabase connection, waiting up to 2 seconds more
+   (`kPhotoAfterConnectWaitSeconds`). Measured: 0.5 s, photo already ready.
+4. The notification goes out once, with the photo, on the open ntfy connection.
+   Measured end to end: 10.6 s, against about 6.7 s for a notification without
+   photo.
+
+If the link is not ready, the notification goes out without it, and
+`processPhoto()` asks again with `consultar` (4 seconds each, up to 45 seconds).
+When the photo is ready, `DeliveryManager::requestRefresh()` republishes the same
+sequence at low priority with the link. Counter updates of that sequence keep
+the link. Any error, an exhausted photo quota or no reply only means no photo;
+after a request without reply the next notifications skip the photo for 10
+minutes.
+
+Both TLS connections fit in memory together (measured 12.7 KB left); with a
+fragmented heap (`kPhotoMinimumBlockWithNtfyBytes`) ntfy is closed first.
+Follow-up queries never run while a notification is due or unconfirmed, or a
+press is in progress. The link is kept in RAM only for the current
+notification. The offline summary carries no photo.
+
+## Visit history
+
+The hogarapp app lists every visit with its photo (hogarapp `docs/timbre.md`,
+"Historial de visitas"). Sessions, press counts and insistence live only in the
+firmware, so it reports them:
+
+- The insistence photo request carries `sesion`, the sequence of the first
+  notification: the app joins both photos in the same visit and shows the
+  insistence as soon as the photo is requested. Both photo requests carry
+  `toques`, the presses of the session so far; later presses arrive with the
+  final report.
+- `DoorbellController` keeps the current visit (`visitDraft_`) up to date on
+  every press: first and last press time, total presses and, when the
+  insistence starts, the presses before it. When the session expires (or an old
+  session is closed after a restart) the visit goes to `VisitLog`; so does each
+  offline summary once delivered (total presses, occasions, last press time).
+- `VisitLog` keeps up to three visits in RAM. They travel with the next
+  maintenance check (`OtaUpdater`), brought forward to one minute after the
+  session ends, and are dropped once the function answers 200. When the log is
+  full the oldest visit is dropped and counted (`visitas_perdidas`).
+
+A restart before the check loses the queued visits: the app then shows the visit
+opened by the photo, without counts.
+
+## Signed updates
+
+`OtaUpdater` pulls signed images from the hogarapp `timbre-foto` function and
+Supabase Storage while the controller reports the doorbell idle, downloads them
+in HTTP ranges sized for a 4 KB TLS buffer, and restarts only when idle again.
+`FunctionProtocol.h` holds the pure parsing helpers covered by host tests. The
+same periodic check carries the health report, recent log lines and remote
+commands (`LogCapture` keeps the lines). Details, limits and the publishing
+procedure are in [OTA](OTA.md).
